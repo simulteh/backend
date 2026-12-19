@@ -9,11 +9,10 @@ import com.simul_tech.netgenius.exceptions.ResourceNotFoundException;
 import com.simul_tech.netgenius.models.Group;
 import com.simul_tech.netgenius.models.GroupInvitation;
 import com.simul_tech.netgenius.models.Student;
-import com.simul_tech.netgenius.models.StudentGroup;
 import com.simul_tech.netgenius.models.User;
 import com.simul_tech.netgenius.repositories.GroupInvitationRepository;
 import com.simul_tech.netgenius.repositories.GroupRepository;
-import com.simul_tech.netgenius.repositories.StudentGroupRepository;
+import com.simul_tech.netgenius.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -33,7 +32,8 @@ import java.util.Map;
 public class StudentInvitationService {
 
     private final GroupInvitationRepository groupInvitationRepository;
-    private final StudentGroupRepository studentGroupRepository;
+    private final UserRepository userRepository;
+    private final StudentEnrollmentService enrollment;
     private final GroupRepository groupRepository;
     private final CurrentUserService currentUserService;
     private final AuditService auditService;
@@ -74,6 +74,8 @@ public class StudentInvitationService {
     }
 
     public MessageResponse accept(Long invitationId) {
+        User user = userRepository.findByIdForUpdate(currentUserService.getCurrentUserId())
+                .orElseThrow(() -> new ResourceNotFoundException("Пользователь не найден"));
         currentUserService.requireEmailConfirmed();
         Student student = currentUserService.getCurrentStudent();
         GroupInvitation invitation = requireOwnedInvitation(invitationId, student);
@@ -87,24 +89,12 @@ public class StudentInvitationService {
             throw new ConflictException("приглашение истекло");
         }
 
-        // Инвариант: студент принадлежит только одному вузу — нельзя вступать в группы чужого вуза.
-        Group group = groupRepository.findById(invitation.getGroupId())
+        Group group = groupRepository.findByIdForUpdate(invitation.getGroupId())
                 .orElseThrow(() -> new ResourceNotFoundException("Группа не найдена: " + invitation.getGroupId()));
-        if (student.getUniversityId() != null
-                && group.getUniversityId() != null
-                && !group.getUniversityId().equals(student.getUniversityId())) {
-            throw new ConflictException("Группа принадлежит другому вузу");
-        }
+        enrollment.enroll(user, group);
 
         invitation.setStatus(InvitationStatus.ACCEPTED);
         groupInvitationRepository.save(invitation);
-
-        if (!studentGroupRepository.existsByStudentIdAndGroupId(student.getId(), invitation.getGroupId())) {
-            StudentGroup link = new StudentGroup();
-            link.setStudentId(student.getId());
-            link.setGroupId(invitation.getGroupId());
-            studentGroupRepository.save(link);
-        }
 
         auditService.log(currentUserService.getCurrentUserId(), "GROUP_INVITATION", invitation.getId(), "ACCEPT");
         return MessageResponse.of("Приглашение принято");

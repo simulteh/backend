@@ -5,6 +5,8 @@ import com.simul_tech.netgenius.exceptions.ConflictException;
 import com.simul_tech.netgenius.exceptions.ResourceNotFoundException;
 import com.simul_tech.netgenius.models.University;
 import com.simul_tech.netgenius.models.UniversityCreationRequest;
+import com.simul_tech.netgenius.repositories.GroupRepository;
+import com.simul_tech.netgenius.repositories.LicenseBatchRepository;
 import com.simul_tech.netgenius.repositories.UniversityCreationRequestRepository;
 import com.simul_tech.netgenius.repositories.UniversityRepository;
 import lombok.RequiredArgsConstructor;
@@ -26,6 +28,8 @@ public class UniversityService {
     private static final String ENTITY_REQUEST = "UniversityCreationRequest";
 
     private final UniversityRepository universityRepository;
+    private final LicenseBatchRepository licenseBatches;
+    private final GroupRepository groups;
     private final UniversityCreationRequestRepository universityCreationRequestRepository;
     private final CurrentUserService currentUserService;
     private final AuditService auditService;
@@ -159,7 +163,11 @@ public class UniversityService {
 
     /** Удаление вуза администратором (404, если нет). */
     public void deleteUniversity(Long id) {
-        University university = getUniversity(id);
+        University university = universityRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Вуз не найден: " + id));
+        if (licenseBatches.existsByUniversityId(id) || groups.existsByUniversityId(id)) {
+            throw new ConflictException("Нельзя удалить вуз с группами или партиями лицензий");
+        }
         universityRepository.delete(university);
         auditService.log(currentUserService.getCurrentUserId(), ENTITY_UNIVERSITY, id, "DELETE");
     }

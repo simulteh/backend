@@ -7,7 +7,7 @@ import jakarta.validation.constraints.Positive;
 @Schema(description = "Запрос на создание партии лицензий")
 public record CreateLicenseBatchRequest(
         @Schema(description = "Идентификатор вуза (опционально)", example = "1")
-        Long universityId,
+        @Positive Long universityId,
         @Schema(description = "Количество лицензий", example = "50")
         @Positive(message = "Количество должно быть положительным") int quantity
 ) {

@@ -34,7 +34,8 @@ public class VerificationController {
     @PostMapping("/student")
     @Operation(summary = "Подать заявку на роль студента",
             description = "Создаёт PENDING-заявку и отправляет администратору письмо с номером заявки и анкетой. "
-                    + "Роль остаётся USER до одобрения администратором. При сбое почты создание заявки откатывается, отправку можно повторить.")
+                    + "Статус студента подтверждает администратор или активация совместимого группового ключа. "
+                    + "При сбое почты создание заявки откатывается, отправку можно повторить.")
     @ApiResponses({
             @ApiResponse(responseCode = "201", description = "Заявка создана, письмо отправлено администратору",
                     content = @Content(mediaType = "application/json", schema = @Schema(implementation = VerificationRequestResponse.class))),

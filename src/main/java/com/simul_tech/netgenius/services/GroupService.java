@@ -19,6 +19,7 @@ import com.simul_tech.netgenius.models.StudentLabProgress;
 import com.simul_tech.netgenius.repositories.GroupInvitationRepository;
 import com.simul_tech.netgenius.repositories.GroupRepository;
 import com.simul_tech.netgenius.repositories.LabRepository;
+import com.simul_tech.netgenius.repositories.LicenseRepository;
 import com.simul_tech.netgenius.repositories.StudentGroupRepository;
 import com.simul_tech.netgenius.repositories.StudentLabProgressRepository;
 import com.simul_tech.netgenius.repositories.StudentRepository;
@@ -56,6 +57,7 @@ public class GroupService {
     private final LabRepository labRepository;
     private final StudentLabProgressRepository studentLabProgressRepository;
     private final UniversityRepository universityRepository;
+    private final LicenseRepository licenseRepository;
     private final CurrentUserService currentUserService;
     private final AuditService auditService;
 
@@ -68,9 +70,8 @@ public class GroupService {
         Long teacherId = currentUserService.getCurrentTeacher().getId();
 
         // Группа всегда принадлежит существующему вузу.
-        if (!universityRepository.existsById(universityId)) {
-            throw new BadRequestException("Вуз не найден: " + universityId);
-        }
+        universityRepository.findByIdForShare(universityId)
+                .orElseThrow(() -> new BadRequestException("Вуз не найден: " + universityId));
 
         Group group = new Group();
         group.setTeacherId(teacherId);
@@ -96,7 +97,7 @@ public class GroupService {
     }
 
     public GroupResponse updateGroup(Long groupId, String groupName) {
-        Group group = requireOwnedGroup(groupId);
+        Group group = lockOwnedGroup(groupId);
         String oldName = group.getGroupName();
         group.setGroupName(groupName);
         Group saved = groupRepository.save(group);
@@ -107,7 +108,10 @@ public class GroupService {
     }
 
     public MessageResponse deleteGroup(Long groupId) {
-        Group group = requireOwnedGroup(groupId);
+        Group group = lockOwnedGroup(groupId);
+        if (licenseRepository.existsByGroupIdAndOwnerUserIdIsNullAndActiveTrue(groupId)) {
+            throw new ConflictException("Нельзя удалить группу с неактивированными ключами");
+        }
 
         List<StudentGroup> links = studentGroupRepository.findByGroupId(groupId);
         if (!links.isEmpty()) {
@@ -125,7 +129,7 @@ public class GroupService {
 
     public InvitationResponse invite(Long groupId, String email, Long studentId) {
         currentUserService.requireEmailConfirmed();
-        Group group = requireOwnedGroup(groupId);
+        Group group = lockOwnedGroup(groupId);
 
         boolean hasEmail = email != null && !email.isBlank();
         if (!hasEmail && studentId == null) {
@@ -199,7 +203,7 @@ public class GroupService {
     }
 
     public MessageResponse removeStudentFromGroup(Long groupId, Long studentId) {
-        requireOwnedGroup(groupId);
+        lockOwnedGroup(groupId);
         studentGroupRepository.deleteByStudentIdAndGroupId(studentId, groupId);
 
         auditService.log(currentUserService.getCurrentUserId(), "STUDENT_GROUP", groupId,
@@ -266,6 +270,13 @@ public class GroupService {
     private Group requireOwnedGroup(Long groupId) {
         Long teacherId = currentUserService.getCurrentTeacher().getId();
         return groupRepository.findByIdAndTeacherId(groupId, teacherId)
+                .orElseThrow(() -> new ResourceNotFoundException("Группа не найдена: " + groupId));
+    }
+
+    private Group lockOwnedGroup(Long groupId) {
+        Long teacherId = currentUserService.getCurrentTeacher().getId();
+        return groupRepository.findByIdForUpdate(groupId)
+                .filter(group -> group.getTeacherId().equals(teacherId))
                 .orElseThrow(() -> new ResourceNotFoundException("Группа не найдена: " + groupId));
     }
 

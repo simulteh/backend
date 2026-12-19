@@ -1,6 +1,8 @@
 package com.simul_tech.netgenius.dto.license;
 
 import com.simul_tech.netgenius.models.License;
+import com.simul_tech.netgenius.enums.ActivationMethod;
+import com.simul_tech.netgenius.enums.LicenseStatus;
 import io.swagger.v3.oas.annotations.media.Schema;
 
 import java.time.Instant;
@@ -12,18 +14,19 @@ public record MyLicenseResponse(
         String licenseKey,
         Instant activatedAt,
         Instant expiresAt,
-        boolean valid
+        boolean valid,
+        Long groupId,
+        ActivationMethod activationMethod
 ) {
     public static MyLicenseResponse from(License license, Instant now) {
-        boolean valid = license.isActive()
-                && license.getExpiresAt() != null
-                && license.getExpiresAt().isAfter(now);
         return new MyLicenseResponse(
                 license.getId(),
-                mask(license.getLicenseKey()),
+                license.effectiveMethod() == ActivationMethod.DIRECT ? null : mask(license.getLicenseKey()),
                 license.getActivatedAt(),
                 license.getExpiresAt(),
-                valid
+                license.statusAt(now) == LicenseStatus.ACTIVATED,
+                license.getGroupId(),
+                license.effectiveMethod()
         );
     }
 

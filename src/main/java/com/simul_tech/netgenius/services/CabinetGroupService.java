@@ -3,6 +3,7 @@ package com.simul_tech.netgenius.services;
 import com.simul_tech.netgenius.dto.common.MessageResponse;
 import com.simul_tech.netgenius.dto.group.CabinetGroupDtos.*;
 import com.simul_tech.netgenius.enums.Role;
+import com.simul_tech.netgenius.exceptions.BadRequestException;
 import com.simul_tech.netgenius.exceptions.ConflictException;
 import com.simul_tech.netgenius.exceptions.ForbiddenOperationException;
 import com.simul_tech.netgenius.exceptions.ResourceNotFoundException;
@@ -29,6 +30,7 @@ public class CabinetGroupService {
     private final UserRepository users;
     private final UniversityRepository universities;
     private final CurrentUserService currentUserService;
+    private final StudentEnrollmentService enrollment;
     private final ScoreService scoreService;
     private final AuditService auditService;
 
@@ -48,7 +50,7 @@ public class CabinetGroupService {
         Group group = new Group();
         group.setTeacherId(teacher.getId());
         group.setGroupName(request.name().trim());
-        group.setOrganization(request.organization().trim());
+        setOrganization(group, request);
         groups.save(group);
         auditService.log(teacher.getUserId(), "GROUP", group.getId(), "CREATE");
         return summary(group, 0);
@@ -73,13 +75,14 @@ public class CabinetGroupService {
             return new StudentItem(user.getId(), user.getLastName(), user.getFirstName(), scores.get(user.getId()));
         }).sorted(Comparator.comparing(StudentItem::lastName).thenComparing(StudentItem::firstName)
                 .thenComparing(StudentItem::id)).toList();
-        return new Detail(group.getId(), group.getGroupName(), organization(group), group.getInviteCode(), items);
+        return new Detail(group.getId(), group.getGroupName(), organization(group), group.getUniversityId(),
+                group.getInviteCode(), items);
     }
 
     public Summary update(Long id, GroupRequest request) {
         Group group = ownedGroup(id, currentTeacher().getId());
         group.setGroupName(request.name().trim());
-        group.setOrganization(request.organization().trim());
+        setOrganization(group, request);
         auditService.log(currentUserService.getCurrentUserId(), "GROUP", id, "UPDATE");
         return summary(group, memberships.countByGroupId(id));
     }
@@ -88,9 +91,8 @@ public class CabinetGroupService {
         Long teacherId = currentTeacher().getId();
         // При добавлении и вступлении одинаковый порядок: пользователь студента, затем группа.
         User user = lockedUser(userId);
-        Student student = studentProfile(user);
         Group group = ownedGroup(groupId, teacherId);
-        addMembership(group, student);
+        enrollment.enroll(user, group);
         return MessageResponse.of("Студент добавлен в группу");
     }
 
@@ -108,10 +110,9 @@ public class CabinetGroupService {
     public MyGroup join(String inviteCode) {
         requireRole(Role.STUDENT);
         User user = lockedUser(currentUserService.getCurrentUserId());
-        Student student = studentProfile(user);
         Group group = groups.findByInviteCodeForUpdate(inviteCode)
                 .orElseThrow(() -> new ResourceNotFoundException("Приглашение не найдено"));
-        addMembership(group, student);
+        enrollment.enroll(user, group);
         Teacher teacher = teachers.findById(group.getTeacherId())
                 .orElseThrow(() -> new ResourceNotFoundException("Преподаватель не найден"));
         User owner = users.findById(teacher.getUserId())
@@ -155,37 +156,9 @@ public class CabinetGroupService {
         });
     }
 
-    private Student studentProfile(User user) {
-        if (user.getRole() != Role.STUDENT) {
-            throw new ConflictException("Указанный пользователь не является студентом");
-        }
-        return students.findByUserId(user.getId()).orElseGet(() -> {
-            Student student = new Student();
-            student.setUserId(user.getId());
-            student.setFullName(fullName(user));
-            student.setVerified(true);
-            return students.save(student);
-        });
-    }
-
     private Group ownedGroup(Long id, Long teacherId) {
         return groups.findByIdForUpdate(id).filter(group -> group.getTeacherId().equals(teacherId))
                 .orElseThrow(() -> new ResourceNotFoundException("Группа не найдена"));
-    }
-
-    private void addMembership(Group group, Student student) {
-        if (group.getUniversityId() != null && student.getUniversityId() != null
-                && !group.getUniversityId().equals(student.getUniversityId())) {
-            throw new ConflictException("Группа принадлежит другому вузу");
-        }
-        if (!memberships.existsByStudentIdAndGroupId(student.getId(), group.getId())) {
-            StudentGroup link = new StudentGroup();
-            link.setStudentId(student.getId());
-            link.setGroupId(group.getId());
-            memberships.save(link);
-            auditService.log(currentUserService.getCurrentUserId(), "GROUP", group.getId(),
-                    "ADD_STUDENT", null, "userId=" + student.getUserId());
-        }
     }
 
     private User lockedUser(Long id) {
@@ -199,20 +172,42 @@ public class CabinetGroupService {
         }
     }
 
-    private String organization(Group group) {
-        if (group.getOrganization() != null) {
-            return group.getOrganization();
+    private void setOrganization(Group group, GroupRequest request) {
+        Long universityId = request.universityId();
+        if (group.getUniversityId() != null) {
+            if (universityId != null && !group.getUniversityId().equals(universityId)) {
+                throw new ConflictException("Нельзя изменить вуз группы");
+            }
+            return;
         }
-        return group.getUniversityId() == null ? null : universities.findById(group.getUniversityId())
-                .map(University::getName).orElse(null);
+        if (universityId == null) {
+            if (request.organization() == null || request.organization().isBlank()) {
+                throw new BadRequestException("Укажите организацию или ID вуза");
+            }
+            group.setOrganization(request.organization().trim());
+            return;
+        }
+        universities.findByIdForShare(universityId)
+                .orElseThrow(() -> new BadRequestException("Вуз не найден: " + universityId));
+        if (group.getId() != null && students.findGroupMembersForUpdate(group.getId()).stream()
+                .anyMatch(student -> student.getUniversityId() != null && !universityId.equals(student.getUniversityId()))) {
+            throw new ConflictException("В группе есть студенты другого вуза");
+        }
+        group.setUniversityId(universityId);
+        group.setOrganization(null);
+    }
+
+    private String organization(Group group) {
+        return group.getUniversityId() == null ? group.getOrganization() : universities.findById(group.getUniversityId())
+                .map(University::getName).orElse(group.getOrganization());
     }
 
     private Summary summary(Group group, long count) {
-        return new Summary(group.getId(), group.getGroupName(), organization(group), count);
+        return new Summary(group.getId(), group.getGroupName(), organization(group), group.getUniversityId(), count);
     }
 
     private MyGroup myGroup(Group group, User teacher) {
-        return new MyGroup(group.getId(), group.getGroupName(), organization(group),
+        return new MyGroup(group.getId(), group.getGroupName(), organization(group), group.getUniversityId(),
                 new TeacherName(teacher.getLastName(), teacher.getFirstName(), teacher.getMiddleName()));
     }
 

@@ -5,6 +5,21 @@ import org.springframework.web.util.HtmlUtils;
 
 @Service
 public class EmailTemplateService {
+    public String buildLicenseAllocationEmail(String link, String universityName, int quantity) {
+        return """
+                <!DOCTYPE html>
+                <html lang="ru">
+                <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333">
+                    <p>Здравствуйте!</p>
+                    <p>Организация <strong>%s</strong> выделила вам лицензии для учеников.</p>
+                    <p>Количество при выдаче — <strong>%d</strong>. Текущий остаток можно проверить в кабинете.</p>
+                    <p><a href="%s">Открыть кабинет преподавателя</a></p>
+                    <p>Команда СИМУЛТЕХ</p>
+                </body>
+                </html>
+                """.formatted(HtmlUtils.htmlEscape(universityName), quantity, HtmlUtils.htmlEscape(link));
+    }
+
     public String buildPasswordResetEmail(String resetLink, String userName) {
         return """
             <!DOCTYPE html>

@@ -7,9 +7,10 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @Schema(description = "Созданная лицензия")
 public record CreatedLicenseResponse(
         Long id,
-        String licenseKey
+        String licenseKey,
+        Long batchId
 ) {
     public static CreatedLicenseResponse from(License license) {
-        return new CreatedLicenseResponse(license.getId(), license.getLicenseKey());
+        return new CreatedLicenseResponse(license.getId(), license.getLicenseKey(), license.getBatchId());
     }
 }
