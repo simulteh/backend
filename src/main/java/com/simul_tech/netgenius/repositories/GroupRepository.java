@@ -12,7 +12,12 @@ import java.util.Optional;
 
 public interface GroupRepository extends JpaRepository<Group, Long> {
     List<Group> findByTeacherId(Long teacherId);
+    boolean existsByUniversityId(Long universityId);
     Optional<Group> findByIdAndTeacherId(Long id, Long teacherId);
+
+    @Query("select count(g) > 0 from Group g where g.universityId <> :universityId "
+            + "and g.id in (select m.groupId from StudentGroup m where m.studentId = :studentId)")
+    boolean hasMembershipAtOtherUniversity(@Param("studentId") Long studentId, @Param("universityId") Long universityId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select g from Group g where g.id = :id")

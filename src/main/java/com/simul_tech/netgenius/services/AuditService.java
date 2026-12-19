@@ -10,7 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Журналирование действий (требование безопасности: Audit Logging Required).
- * Запись ведётся в отдельной транзакции, чтобы сбой аудита не откатывал бизнес-операцию.
+ * log ведёт независимый журнал, recordChange сохраняет запись в транзакции вызывающего сервиса.
  */
 @Slf4j
 @Service
@@ -22,17 +22,24 @@ public class AuditService {
     public void log(Long actorUserId, String entityType, Long entityId, String action,
                     String oldValue, String newValue) {
         try {
-            AuditLog entry = new AuditLog();
-            entry.setActorUserId(actorUserId);
-            entry.setEntityType(entityType);
-            entry.setEntityId(entityId);
-            entry.setAction(action);
-            entry.setOldValue(truncate(oldValue));
-            entry.setNewValue(truncate(newValue));
-            auditLogRepository.save(entry);
+            recordChange(actorUserId, entityType, entityId, action, oldValue, newValue);
         } catch (Exception e) {
             log.warn("Не удалось записать аудит [{} {} {}]: {}", entityType, entityId, action, e.getMessage());
         }
+    }
+
+    /** Для выдачи прав и лицензий журнал фиксируется вместе с бизнес-операцией, включая массовую выдачу. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordChange(Long actorUserId, String entityType, Long entityId, String action,
+                             String oldValue, String newValue) {
+        AuditLog entry = new AuditLog();
+        entry.setActorUserId(actorUserId);
+        entry.setEntityType(entityType);
+        entry.setEntityId(entityId);
+        entry.setAction(action);
+        entry.setOldValue(truncate(oldValue));
+        entry.setNewValue(truncate(newValue));
+        auditLogRepository.save(entry);
     }
 
     public void log(Long actorUserId, String entityType, Long entityId, String action) {

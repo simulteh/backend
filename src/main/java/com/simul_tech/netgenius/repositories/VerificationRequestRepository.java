@@ -20,6 +20,7 @@ public interface VerificationRequestRepository extends JpaRepository<Verificatio
     Optional<VerificationRequest> findByIdForUpdate(@Param("id") Long id);
 
     List<VerificationRequest> findByUserIdOrderByCreatedAtDesc(Long userId);
+    List<VerificationRequest> findByUserIdAndStatus(Long userId, VerificationStatus status);
     List<VerificationRequest> findByStatus(VerificationStatus status);
     boolean existsByUserIdAndStatus(Long userId, VerificationStatus status);
 }

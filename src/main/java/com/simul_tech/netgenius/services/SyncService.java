@@ -15,7 +15,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import org.apache.commons.codec.digest.DigestUtils;
 import com.simul_tech.netgenius.models.Lab;
 import com.simul_tech.netgenius.models.LabAttempt;
-import com.simul_tech.netgenius.models.License;
 import com.simul_tech.netgenius.models.Student;
 import com.simul_tech.netgenius.models.StudentLabProgress;
 import com.simul_tech.netgenius.repositories.LabAttemptRepository;
@@ -135,10 +134,7 @@ public class SyncService {
      */
     private void requireValidLicense(Long userId) {
         Instant now = Instant.now();
-        boolean hasValid = licenseRepository.findByOwnerUserId(userId).stream()
-                .anyMatch(license -> license.isActive()
-                        && license.getExpiresAt() != null
-                        && license.getExpiresAt().isAfter(now));
+        boolean hasValid = licenseRepository.existsByOwnerUserIdAndActiveTrueAndExpiresAtAfter(userId, now);
         if (!hasValid) {
             throw new ForbiddenOperationException("нет действующей лицензии");
         }

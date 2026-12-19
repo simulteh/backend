@@ -15,7 +15,10 @@ public final class CabinetGroupDtos {
 
     @Schema(name = "CabinetGroupRequest")
     public record GroupRequest(@NotBlank @Size(max = 255) String name,
-                               @NotBlank @Size(max = 255) String organization) { }
+                               @Schema(description = "Название организации для группы без universityId")
+                               @Size(max = 255) String organization,
+                               @Schema(description = "ID вуза из справочника. После привязки сменить или удалить вуз группы нельзя")
+                               @Positive Long universityId) { }
 
     @Schema(name = "AddGroupStudentRequest")
     public record AddStudentRequest(
@@ -23,10 +26,10 @@ public final class CabinetGroupDtos {
             @NotNull @Positive Long studentId) { }
 
     @Schema(name = "CabinetGroupSummary")
-    public record Summary(Long id, String name, String organization, long studentsCount) { }
+    public record Summary(Long id, String name, String organization, Long universityId, long studentsCount) { }
 
     @Schema(name = "CabinetGroupDetail")
-    public record Detail(Long id, String name, String organization, String inviteCode,
+    public record Detail(Long id, String name, String organization, Long universityId, String inviteCode,
                          List<StudentItem> students) { }
 
     @Schema(name = "CabinetGroupStudent")
@@ -40,5 +43,5 @@ public final class CabinetGroupDtos {
     public record TeacherName(String lastName, String firstName, String middleName) { }
 
     @Schema(name = "CabinetStudentGroup")
-    public record MyGroup(Long id, String name, String organization, TeacherName teacher) { }
+    public record MyGroup(Long id, String name, String organization, Long universityId, TeacherName teacher) { }
 }

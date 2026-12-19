@@ -1,15 +1,15 @@
 package com.simul_tech.netgenius.services;
 
 import com.simul_tech.netgenius.dto.license.*;
+import com.simul_tech.netgenius.dto.license.LicenseAllocationDtos.DirectRequest;
+import com.simul_tech.netgenius.enums.ActivationMethod;
 import com.simul_tech.netgenius.enums.LicenseAction;
+import com.simul_tech.netgenius.exceptions.BadRequestException;
 import com.simul_tech.netgenius.exceptions.ConflictException;
+import com.simul_tech.netgenius.exceptions.ForbiddenOperationException;
 import com.simul_tech.netgenius.exceptions.ResourceNotFoundException;
-import com.simul_tech.netgenius.models.License;
-import com.simul_tech.netgenius.models.LicenseActivationLog;
-import com.simul_tech.netgenius.models.LicenseBatch;
-import com.simul_tech.netgenius.repositories.LicenseActivationLogRepository;
-import com.simul_tech.netgenius.repositories.LicenseBatchRepository;
-import com.simul_tech.netgenius.repositories.LicenseRepository;
+import com.simul_tech.netgenius.models.*;
+import com.simul_tech.netgenius.repositories.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,134 +18,139 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
+import java.util.Locale;
 
-/**
- * Управление лицензиями симулятора: активация пользователем, история, выпуск
- * администратором (одиночный и партиями). Лицензия действует 365 дней с момента
- * активации, ключ активируется только один раз.
- */
 @Service
 @Transactional
 @RequiredArgsConstructor
 public class LicenseService {
-
-    /** Срок действия лицензии после активации. */
     private static final Duration LICENSE_DURATION = Duration.ofDays(365);
-    private static final String ENTITY_TYPE = "LICENSE";
 
-    private final LicenseRepository licenseRepository;
-    private final LicenseBatchRepository licenseBatchRepository;
-    private final LicenseActivationLogRepository licenseActivationLogRepository;
-    private final CurrentUserService currentUserService;
-    private final AuditService auditService;
+    private final LicenseRepository licenses;
+    private final LicenseBatchRepository batches;
+    private final LicenseActivationLogRepository history;
+    private final UserRepository users;
+    private final UniversityRepository universities;
+    private final LicenseAllocationService allocation;
+    private final StudentEnrollmentService enrollment;
+    private final CurrentUserService current;
+    private final AuditService audit;
 
-    /** POST /licenses/activate. */
     public ActivatedLicenseResponse activate(String licenseKey) {
-        currentUserService.requireEmailConfirmed();
-        Long currentUserId = currentUserService.getCurrentUserId();
-
-        // Блокирующая выборка: гарантирует, что параллельные запросы не активируют один ключ дважды.
-        License license = licenseRepository.findWithLockByLicenseKey(licenseKey)
-                .orElseThrow(() -> new ResourceNotFoundException("Лицензия не найдена"));
-
-        if (license.isActivated() || license.getOwnerUserId() != null) {
-            throw new ConflictException("ключ уже активирован");
+        User user = lockedUser(current.getCurrentUserId());
+        if (!user.isEnabled()) throw new ForbiddenOperationException("Требуется подтверждение email");
+        String key = licenseKey.trim();
+        String normalized = key.toUpperCase(Locale.ROOT);
+        // Сохраняем точное совпадение для кодов из старой БД и принимаем новые UUID в любом регистре.
+        var match = licenses.findWithLockByLicenseKey(key);
+        if (match.isEmpty() && !normalized.equals(key)) {
+            match = licenses.findWithLockByLicenseKey(normalized);
         }
+        License license = match
+                .orElseThrow(() -> new ResourceNotFoundException("Лицензия не найдена"));
+        LicenseAllocationService.Target target = switch (license.statusAt(Instant.now())) {
+            case FREE -> null;
+            case DISTRIBUTED -> allocation.activationTarget(license);
+            case ASSIGNED, REVOKED -> throw new ConflictException("Ключ недоступен для активации");
+            case ACTIVATED, EXPIRED -> throw new ConflictException("Ключ уже активирован");
+        };
+        return activateFor(user, license, target, ActivationMethod.KEY);
+    }
 
+    public ActivatedLicenseResponse direct(DirectRequest request) {
+        User student = lockedUser(request.studentId());
+        LicenseAllocationService.Allocation grant = allocation.allocate(request.batchId(), request.groupId(), 1);
+        return activateFor(student, grant.items().get(0), grant.target(), ActivationMethod.DIRECT);
+    }
+
+    private User lockedUser(Long id) {
+        // Блокировка владельца защищает и от двух разных ключей, активируемых одновременно.
+        return users.findByIdForUpdate(id).orElseThrow(() -> new ResourceNotFoundException("Пользователь не найден"));
+    }
+
+    private ActivatedLicenseResponse activateFor(User user, License license, LicenseAllocationService.Target target,
+                                                 ActivationMethod method) {
         Instant now = Instant.now();
-        license.setOwnerUserId(currentUserId);
+        if (licenses.existsByOwnerUserIdAndActiveTrueAndExpiresAtAfter(user.getId(), now)) {
+            throw new ConflictException("У пользователя уже есть действующая лицензия");
+        }
+        if (target != null) {
+            enrollment.enrollLicensed(user, target.group(), method == ActivationMethod.KEY);
+        }
+        license.setOwnerUserId(user.getId());
         license.setActivatedAt(now);
         license.setExpiresAt(now.plus(LICENSE_DURATION));
-        license.setActive(true);
-        License saved = licenseRepository.save(license);
+        license.setActivationMethod(method);
+        writeLog(license.getId(), user.getId(), LicenseAction.ACTIVATED);
+        audit.recordChange(current.getCurrentUserId(), "LICENSE", license.getId(), "ACTIVATED", null,
+                "method=" + method + ",ownerUserId=" + user.getId() + ",groupId=" + license.getGroupId());
 
-        writeLog(saved.getId(), currentUserId, LicenseAction.ACTIVATED);
-        auditService.log(currentUserId, ENTITY_TYPE, saved.getId(), LicenseAction.ACTIVATED.name());
-
-        return ActivatedLicenseResponse.from(saved);
+        return new ActivatedLicenseResponse(license.getId(), license.getExpiresAt(), license.isActive(),
+                method, user.getId(), user.getRole(), license.getGroupId(),
+                target == null ? null : target.group().getGroupName(),
+                target == null ? null : target.university().getId(),
+                target == null ? null : target.university().getName(),
+                target == null ? null : target.teacher().getFullName());
     }
 
-    /** GET /licenses/me. */
     @Transactional(readOnly = true)
     public List<MyLicenseResponse> myLicenses() {
-        Long currentUserId = currentUserService.getCurrentUserId();
         Instant now = Instant.now();
-        return licenseRepository.findByOwnerUserId(currentUserId).stream()
-                .map(license -> MyLicenseResponse.from(license, now))
-                .toList();
+        return licenses.findByOwnerUserId(current.getCurrentUserId()).stream()
+                .map(license -> MyLicenseResponse.from(license, now)).toList();
     }
 
-    /** GET /licenses/history. */
     @Transactional(readOnly = true)
     public List<LicenseHistoryResponse> history() {
-        Long currentUserId = currentUserService.getCurrentUserId();
-        return licenseActivationLogRepository.findByUserIdOrderByCreatedAtDesc(currentUserId).stream()
-                .map(LicenseHistoryResponse::from)
-                .toList();
+        return history.findByUserIdOrderByCreatedAtDesc(current.getCurrentUserId()).stream()
+                .map(LicenseHistoryResponse::from).toList();
     }
 
-    /** POST /admin/licenses/create. */
     public CreatedLicenseResponse create(CreateLicenseRequest request) {
-        Long adminId = currentUserService.getCurrentUserId();
-
-        License license = new License();
-        license.setLicenseKey(generateUniqueKey());
-        license.setIssuedByAdmin(adminId);
-        license.setActive(true);
-        license.setOwnerUserId(null);
-        License saved = licenseRepository.save(license);
-
-        writeLog(saved.getId(), adminId, LicenseAction.CREATED);
-        auditService.log(adminId, ENTITY_TYPE, saved.getId(), LicenseAction.CREATED.name());
-
-        return CreatedLicenseResponse.from(saved);
+        Long adminId = current.getCurrentUserId();
+        Long batchId = request.universityId() == null ? null : newBatch(request.universityId(), 1, adminId).getId();
+        License license = issue(adminId, batchId);
+        audit.recordChange(adminId, "LICENSE", license.getId(), "CREATED", null, null);
+        return CreatedLicenseResponse.from(license);
     }
 
-    /** POST /admin/licenses/batch. */
     public LicenseBatchResponse createBatch(CreateLicenseBatchRequest request) {
-        Long adminId = currentUserService.getCurrentUserId();
-
-        LicenseBatch batch = new LicenseBatch();
-        batch.setUniversityId(request.universityId());
-        batch.setQuantity(request.quantity());
-        batch.setCreatedByAdmin(adminId);
-        LicenseBatch savedBatch = licenseBatchRepository.save(batch);
-
-        List<String> keys = new ArrayList<>(request.quantity());
-        for (int i = 0; i < request.quantity(); i++) {
-            License license = new License();
-            license.setLicenseKey(generateUniqueKey());
-            license.setIssuedByAdmin(adminId);
-            license.setBatchId(savedBatch.getId());
-            license.setActive(true);
-            license.setOwnerUserId(null);
-            License saved = licenseRepository.save(license);
-
-            writeLog(saved.getId(), adminId, LicenseAction.CREATED);
-            keys.add(saved.getLicenseKey());
+        Long adminId = current.getCurrentUserId();
+        LicenseBatch batch = newBatch(request.universityId(), request.quantity(), adminId);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; i < batch.getQuantity(); i++) {
+            keys.add(issue(adminId, batch.getId()).getLicenseKey());
         }
-
-        auditService.log(adminId, "LICENSE_BATCH", savedBatch.getId(), LicenseAction.CREATED.name());
-
-        return new LicenseBatchResponse(savedBatch.getId(), savedBatch.getQuantity(), keys);
+        return new LicenseBatchResponse(batch.getId(), batch.getQuantity(), keys);
     }
 
-    /** GET /admin/licenses. */
+    private LicenseBatch newBatch(Long universityId, int quantity, Long adminId) {
+        if (universityId != null && universities.findByIdForShare(universityId).isEmpty()) {
+            throw new BadRequestException("Вуз не найден");
+        }
+        LicenseBatch batch = new LicenseBatch();
+        batch.setUniversityId(universityId);
+        batch.setQuantity(quantity);
+        batch.setCreatedByAdmin(adminId);
+        batches.save(batch);
+        audit.recordChange(adminId, "LICENSE_BATCH", batch.getId(), "CREATED", null, "quantity=" + quantity);
+        return batch;
+    }
+
+    private License issue(Long adminId, Long batchId) {
+        License license = new License();
+        license.rotateKey();
+        license.setIssuedByAdmin(adminId);
+        license.setBatchId(batchId);
+        licenses.save(license);
+        writeLog(license.getId(), adminId, LicenseAction.CREATED);
+        return license;
+    }
+
     @Transactional(readOnly = true)
     public List<AdminLicenseResponse> findAll() {
-        return licenseRepository.findAll().stream()
-                .map(AdminLicenseResponse::from)
-                .toList();
-    }
-
-    /** Генерирует уникальный ключ лицензии, повторяя при коллизии. */
-    private String generateUniqueKey() {
-        String key;
-        do {
-            key = UUID.randomUUID().toString().toUpperCase();
-        } while (licenseRepository.existsByLicenseKey(key));
-        return key;
+        Instant now = Instant.now();
+        return licenses.findAll().stream().map(l -> AdminLicenseResponse.from(l, now)).toList();
     }
 
     private void writeLog(Long licenseId, Long userId, LicenseAction action) {
@@ -153,6 +158,6 @@ public class LicenseService {
         log.setLicenseId(licenseId);
         log.setUserId(userId);
         log.setAction(action);
-        licenseActivationLogRepository.save(log);
+        history.save(log);
     }
 }

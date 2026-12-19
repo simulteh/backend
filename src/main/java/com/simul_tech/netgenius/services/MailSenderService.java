@@ -58,6 +58,12 @@ public class MailSenderService {
 
     }
 
+    public void sendLicenseAllocationEmail(String email, String universityName, int quantity) {
+        String link = frontendUrl.replaceAll("/+$", "") + "/teacher-profile";
+        send(buildMessage("Вам выделены лицензии — СИМУЛТЕХ", email,
+                emailTemplateService.buildLicenseAllocationEmail(link, universityName, quantity)));
+    }
+
     public void sendStudentRequest(User user, Long requestId, Student student) {
         requireVerificationRecipient();
         try {
@@ -78,7 +84,8 @@ public class MailSenderService {
             appendDetail(body, "Направление", student.getDirection());
             appendDetail(body, "Курс", student.getCourse());
             appendDetail(body, "Степень", student.getDegree());
-            body.append("\n\nРоль STUDENT выдаётся администратором после проверки заявки.")
+            body.append("\n\nПеред рассмотрением проверьте статус заявки. "
+                            + "При активации совместимого ключа группы заявка одобряется автоматически.")
                     .append(reviewInstructions(requestId));
             helper.setText(body.toString(), false);
             send(message);

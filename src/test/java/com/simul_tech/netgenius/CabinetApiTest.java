@@ -59,6 +59,9 @@ class CabinetApiTest {
     @Autowired private GroupRepository groups;
     @Autowired private StudentGroupRepository memberships;
     @Autowired private UniversityRepository universities;
+    @Autowired private LicenseBatchRepository batches;
+    @Autowired private LicenseRepository licenses;
+    @Autowired private AuditLogRepository auditLog;
     @Autowired private UserLevelScoreRepository scores;
     @Autowired private VerificationRequestRepository verifications;
     @Autowired private JwtCore jwtCore;
@@ -227,6 +230,112 @@ class CabinetApiTest {
         assertThat(detail.path("organization").asText()).isEqualTo(university.getName());
         assertThat(detail.path("inviteCode").asText()).isNotBlank();
         assertThat(groupDetail(teacher, group.getId()).path("inviteCode")).isEqualTo(detail.path("inviteCode"));
+    }
+
+    @Test
+    void groupUniversityIsValidatedAndCannotBeReplacedByNameOrId() throws Exception {
+        User teacher = user(Role.TEACHER);
+        University university = university();
+        for (String invalid : List.of("{\"name\":\"G\"}", "{\"name\":\"G\",\"organization\":\" \"}",
+                "{\"name\":\"G\",\"universityId\":0}", "{\"name\":\"G\",\"universityId\":9223372036854775807}")) {
+            mvc.perform(auth(post("/groups"), teacher).contentType(MediaType.APPLICATION_JSON).content(invalid))
+                    .andExpect(status().isBadRequest());
+        }
+        long id = createUniversityGroup(teacher, university);
+        mvc.perform(auth(put("/groups/" + id), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("name", "G", "universityId", university().getId()))))
+                .andExpect(status().isConflict());
+        mvc.perform(auth(put("/groups/" + id), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"New\",\"organization\":\"Другой вуз\",\"universityId\":null}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.universityId").value(university.getId()))
+                .andExpect(jsonPath("$.organization").value(university.getName()));
+        university.setName("Новое название вуза");
+        universities.save(university);
+        mvc.perform(auth(get("/groups"), teacher)).andExpect(jsonPath("$[0].organization").value(university.getName()));
+        JsonNode detail = groupDetail(teacher, id);
+        assertThat(detail.required("universityId").asLong()).isEqualTo(university.getId());
+        User student = user(Role.STUDENT);
+        mvc.perform(auth(post("/groups/join/" + detail.required("inviteCode").asText()), student))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.universityId").value(university.getId()));
+        mvc.perform(auth(get("/groups/my"), student)).andExpect(jsonPath("$[0].organization").value(university.getName()))
+                .andExpect(jsonPath("$[0].universityId").value(university.getId()));
+    }
+
+    @Test
+    void bindingExistingGroupRejectsIncompatibleStudentsAndPreservesPreviousData() throws Exception {
+        User teacher = user(Role.TEACHER);
+        University university = university();
+        Student student = new Student();
+        student.setUserId(user(Role.STUDENT).getId());
+        student.setUniversityId(university.getId());
+        students.save(student);
+        long id = createGroup(teacher, "G", "Текст").required("id").asLong();
+        mvc.perform(auth(post("/groups/" + id + "/students"), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("studentId", student.getUserId()))))
+                .andExpect(status().isOk());
+        mvc.perform(auth(put("/groups/" + id), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("name", "New", "universityId", university().getId()))))
+                .andExpect(status().isConflict());
+        assertThat(groups.findById(id).orElseThrow().getUniversityId()).isNull();
+        assertThat(groupDetail(teacher, id).required("name").asText()).isEqualTo("G");
+        mvc.perform(auth(put("/groups/" + id), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("name", "G", "universityId", university.getId()))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.organization").value(university.getName()))
+                .andExpect(jsonPath("$.studentsCount").value(1));
+    }
+
+    @Test
+    void groupKeyResolvesOnlyCompatibleStudentRequestAndProtectsGroupUntilUsed() throws Exception {
+        User teacher = user(Role.TEACHER);
+        University university = university();
+        long groupId = createUniversityGroup(teacher, university);
+        LicenseBatch batch = new LicenseBatch();
+        batch.setUniversityId(university.getId());
+        batch.setQuantity(1);
+        batches.save(batch);
+        License key = new License();
+        key.setLicenseKey(UUID.randomUUID().toString().toUpperCase(Locale.ROOT));
+        key.setBatchId(batch.getId());
+        key.setAssignedTeacherUserId(teacher.getId());
+        key.setGroupId(groupId);
+        licenses.save(key);
+        String body = mapper.writeValueAsString(Map.of("licenseKey", key.getLicenseKey()));
+        mvc.perform(auth(delete("/teacher/groups/" + groupId), teacher)).andExpect(status().isConflict());
+
+        User applicant = user(Role.USER);
+        mvc.perform(teacherRequest(applicant, pdf())).andExpect(status().isOk());
+        User other = user(Role.USER);
+        mvc.perform(auth(post("/verification/student"), other).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("fullName", "Иван", "universityId", university().getId()))))
+                .andExpect(status().isCreated());
+        for (User blocked : List.of(applicant, other)) {
+            mvc.perform(auth(post("/licenses/activate"), blocked).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isConflict());
+            assertThat(verifications.findByUserIdAndStatus(blocked.getId(), VerificationStatus.PENDING)).hasSize(1);
+            assertThat(users.findById(blocked.getId()).orElseThrow().getRole()).isEqualTo(Role.USER);
+        }
+        assertThat(memberships.countByGroupId(groupId)).isZero();
+        assertThat(licenses.findById(key.getId()).orElseThrow().getOwnerUserId()).isNull();
+
+        User candidate = user(Role.USER);
+        mvc.perform(auth(post("/verification/student"), candidate).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fullName\":\"Иван Иванов\",\"course\":3}"))
+                .andExpect(status().isCreated());
+        mvc.perform(auth(post("/licenses/activate"), candidate).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk());
+        VerificationRequest request = verifications.findByUserIdOrderByCreatedAtDesc(candidate.getId()).get(0);
+        assertThat(request.getStatus()).isEqualTo(VerificationStatus.APPROVED);
+        assertThat(request.getReviewedBy()).isNull();
+        assertThat(request.getReviewedAt()).isNotNull();
+        assertThat(auditLog.findAll()).anyMatch(entry -> request.getId().equals(entry.getEntityId())
+                && "APPROVE_BY_LICENSE".equals(entry.getAction()) && candidate.getId().equals(entry.getActorUserId()));
+        Student profile = students.findByUserId(candidate.getId()).orElseThrow();
+        assertThat(profile.isVerified()).isTrue();
+        assertThat(profile.getUniversityId()).isEqualTo(university.getId());
+        assertThat(profile.getCourse()).isEqualTo(3);
+        assertThat(memberships.existsByStudentIdAndGroupId(profile.getId(), groupId)).isTrue();
+        mvc.perform(auth(delete("/teacher/groups/" + groupId), teacher)).andExpect(status().isOk());
+        assertThat(licenses.findById(key.getId()).orElseThrow().getOwnerUserId()).isEqualTo(candidate.getId());
     }
 
     @Test
@@ -450,6 +559,14 @@ class CabinetApiTest {
                 .path("content").path("application/json").path("schema").path("$ref").asText())
                 .isEqualTo("#/components/schemas/CabinetGroupDetail");
         assertThat(api.path("security").isMissingNode()).isTrue();
+        for (String path : List.of("/admin/licenses/batches/{id}/assign", "/admin/licenses/{id}/reclaim",
+                "/teacher/licenses/direct", "/teacher/licenses/distribute", "/teacher/licenses/{id}/recall",
+                "/licenses/activate")) {
+            JsonNode operation = api.path("paths").path(path).path("post");
+            assertThat(operation.path("security").get(0).has("bearerAuth")).as(path).isTrue();
+            assertThat(operation.path("responses").path("200").path("content").isEmpty()).as(path).isFalse();
+            assertThat(operation.path("responses").has("409")).as(path).isTrue();
+        }
         for (String path : List.of("/auth/login", "/auth/register", "/auth/refresh")) {
             assertThat(api.path("paths").path(path).path("post").path("security").isEmpty()).isTrue();
         }
@@ -563,6 +680,19 @@ class CabinetApiTest {
         return read(mvc.perform(auth(post("/groups"), teacher).contentType(MediaType.APPLICATION_JSON)
                         .content(mapper.writeValueAsString(Map.of("name", name, "organization", organization))))
                 .andExpect(status().isCreated()).andReturn());
+    }
+
+    private University university() {
+        University university = new University();
+        university.setName("Университет " + UUID.randomUUID());
+        return universities.save(university);
+    }
+
+    private long createUniversityGroup(User teacher, University university) throws Exception {
+        return read(mvc.perform(auth(post("/groups"), teacher).contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("name", "G", "universityId", university.getId()))))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.organization").value(university.getName()))
+                .andExpect(jsonPath("$.universityId").value(university.getId())).andReturn()).required("id").asLong();
     }
 
     private JsonNode groupDetail(User teacher, long id) throws Exception {

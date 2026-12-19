@@ -40,10 +40,10 @@ public class CabinetGroupController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    @Operation(summary = "Создать группу (TEACHER)")
+    @Operation(summary = "Создать группу (TEACHER)", description = "Укажите organization или universityId из справочника вузов.")
     @ApiResponses({
             @ApiResponse(responseCode = "201", description = "Группа создана", content = @Content(schema = @Schema(implementation = Summary.class))),
-            @ApiResponse(responseCode = "400", description = "Не заполнены название или организация", content = @Content(schema = @Schema(implementation = ApiError.class)))
+            @ApiResponse(responseCode = "400", description = "Не заполнены название или организация либо не найден вуз", content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     public Summary create(@Valid @RequestBody GroupRequest request) { return service.create(request); }
 
@@ -57,11 +57,13 @@ public class CabinetGroupController {
     public Detail detail(@PathVariable Long id) { return service.detail(id); }
 
     @PutMapping("/{id}")
-    @Operation(summary = "Изменить название и организацию своей группы")
+    @Operation(summary = "Обновить свою группу или привязать её к вузу",
+            description = "После привязки universityId сохраняется, а название организации берётся из справочника.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Группа обновлена", content = @Content(schema = @Schema(implementation = Summary.class))),
             @ApiResponse(responseCode = "400", description = "Некорректный ID или поля группы", content = @Content(schema = @Schema(implementation = ApiError.class))),
-            @ApiResponse(responseCode = "404", description = "Группа не найдена или принадлежит другому преподавателю", content = @Content(schema = @Schema(implementation = ApiError.class)))
+            @ApiResponse(responseCode = "404", description = "Группа не найдена или принадлежит другому преподавателю", content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "409", description = "Группа или её студенты уже привязаны к другому вузу", content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     public Summary update(@PathVariable Long id, @Valid @RequestBody GroupRequest request) {
         return service.update(id, request);
